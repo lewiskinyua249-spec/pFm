@@ -48,14 +48,28 @@ def create_app(test_config=None):
     # Load authenticated users
     @login_manager.user_loader
     def load_user(user_id):
+        if not isinstance(user_id, str):
+            return None
 
+        parts = user_id.split(":", 1)
         try:
-            user_id = int(user_id)
-
+            database_id = int(parts[0])
         except (ValueError, TypeError):
             return None
 
-        return db.session.get(User, user_id)
+        user = db.session.get(User, database_id)
+        if not user:
+            return None
+
+        if len(parts) == 1:
+            return user if user.session_version == 1 else None
+
+        try:
+            session_version = int(parts[1])
+        except (ValueError, TypeError):
+            return None
+
+        return user if user.session_version == session_version else None
 
     # Register authentication routes
     from app.routes.auth import auth

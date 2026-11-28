@@ -5,6 +5,7 @@ import pytest
 from app import create_app
 from app.services.email_service import (
     EmailDeliveryError,
+    send_password_reset_email,
     send_verification_email
 )
 
@@ -125,3 +126,31 @@ def test_gmail_rejects_non_app_password_before_connecting(app):
             )
 
     smtp_factory.assert_not_called()
+
+
+def test_send_password_reset_email_uses_configured_smtp(app):
+    app.config.update({
+        "MAIL_SERVER": "smtp.gmail.com",
+        "MAIL_PORT": 587,
+        "MAIL_USE_TLS": True,
+        "MAIL_USE_SSL": False,
+        "MAIL_USERNAME": "sender@gmail.com",
+        "MAIL_PASSWORD": "abcdefghijklmnop",
+        "MAIL_DEFAULT_SENDER": "sender@gmail.com"
+    })
+
+    with app.app_context(), patch(
+        "app.services.email_service.smtplib.SMTP"
+    ) as smtp_factory:
+        smtp = smtp_factory.return_value.__enter__.return_value
+
+        send_password_reset_email(
+            "person@example.com",
+            "https://example.com/reset-password/secret-token"
+        )
+
+    message = smtp.send_message.call_args.args[0]
+    assert message["To"] == "person@example.com"
+    assert "Reset your Personal Finance Manager password" in message["Subject"]
+    assert "https://example.com/reset-password/secret-token" in message.get_content()
+    assert "only be used once" in message.get_content()

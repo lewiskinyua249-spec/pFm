@@ -30,6 +30,7 @@ from app import db
 from app.models import User
 from app.services.email_service import (
     EmailDeliveryError,
+    send_password_reset_email,
     send_verification_email
 )
 
@@ -52,6 +53,15 @@ def _hash_verification_code(user_id, code):
     return hmac.new(
         secret,
         f"{user_id}:{code}".encode("utf-8"),
+        hashlib.sha256
+    ).hexdigest()
+
+
+def _hash_password_reset_token(token):
+    secret = current_app.config["SECRET_KEY"].encode("utf-8")
+    return hmac.new(
+        secret,
+        token.encode("utf-8"),
         hashlib.sha256
     ).hexdigest()
 
@@ -232,6 +242,130 @@ def login():
         flash("Invalid email or password.", "error")
 
     return render_template("login.html")
+
+
+@auth.route("/forgot-password", methods=["GET", "POST"])
+def forgot_password():
+    if current_user.is_authenticated:
+        return redirect(url_for("main.dashboard"))
+
+    if request.method == "POST":
+        email = _normalize_email(
+            request.form.get("email", "").strip()
+        )
+        if email and len(email) <= 120:
+            user = User.query.filter_by(
+                email=email,
+                email_verified=True
+            ).first()
+            if user:
+                now = datetime.now(timezone.utc).replace(tzinfo=None)
+                cooldown = current_app.config[
+                    "PASSWORD_RESET_RESEND_COOLDOWN"
+                ]
+                can_send = not user.password_reset_sent_at
+                if user.password_reset_sent_at:
+                    elapsed = (
+                        now - user.password_reset_sent_at
+                    ).total_seconds()
+                    can_send = elapsed >= cooldown
+
+                if can_send:
+                    token = secrets.token_urlsafe(32)
+                    user.password_reset_token_hash = (
+                        _hash_password_reset_token(token)
+                    )
+                    user.password_reset_expires_at = now + timedelta(
+                        seconds=current_app.config[
+                            "PASSWORD_RESET_TOKEN_MAX_AGE"
+                        ]
+                    )
+                    db.session.commit()
+
+                    reset_url = url_for(
+                        "auth.reset_password",
+                        token=token,
+                        _external=True
+                    )
+                    try:
+                        send_password_reset_email(user.email, reset_url)
+                    except EmailDeliveryError:
+                        user.password_reset_token_hash = None
+                        user.password_reset_expires_at = None
+                        db.session.commit()
+                        current_app.logger.exception(
+                            "Could not send password reset email for "
+                            "user id %s.",
+                            user.id
+                        )
+                    else:
+                        user.password_reset_sent_at = now
+                        db.session.commit()
+
+        flash(
+            "If a verified account exists for that email, password reset "
+            "instructions will be sent shortly.",
+            "info"
+        )
+        return redirect(url_for("auth.forgot_password"))
+
+    return render_template("forgot_password.html")
+
+
+@auth.route("/reset-password/<token>", methods=["GET", "POST"])
+def reset_password(token):
+    token_hash = _hash_password_reset_token(token)
+    user = User.query.filter_by(
+        password_reset_token_hash=token_hash
+    ).first()
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+
+    if not user:
+        flash(
+            "That password reset link is invalid or expired. Request a new one.",
+            "error"
+        )
+        return redirect(url_for("auth.forgot_password"))
+
+    if (
+        not user.password_reset_expires_at
+        or now >= user.password_reset_expires_at
+    ):
+        user.password_reset_token_hash = None
+        user.password_reset_expires_at = None
+        db.session.commit()
+        flash(
+            "That password reset link is invalid or expired. Request a new one.",
+            "error"
+        )
+        return redirect(url_for("auth.forgot_password"))
+
+    if request.method == "POST":
+        password = request.form.get("password", "")
+        password_confirmation = request.form.get(
+            "password_confirmation",
+            ""
+        )
+        if len(password) < 8:
+            flash("Password must be at least 8 characters.", "error")
+            return render_template("reset_password.html", token=token)
+
+        if password != password_confirmation:
+            flash("Passwords do not match.", "error")
+            return render_template("reset_password.html", token=token)
+
+        user.set_password(password)
+        user.password_reset_token_hash = None
+        user.password_reset_expires_at = None
+        user.session_version += 1
+        db.session.commit()
+        flash(
+            "Your password has been reset. You can now log in.",
+            "success"
+        )
+        return redirect(url_for("auth.login"))
+
+    return render_template("reset_password.html", token=token)
 
 
 @auth.route("/verify-email", methods=["GET", "POST"])

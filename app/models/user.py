@@ -64,6 +64,29 @@ class User(UserMixin, db.Model):
         server_default="0"
     )
 
+    password_reset_token_hash = db.Column(
+        db.String(64),
+        nullable=True,
+        index=True
+    )
+
+    password_reset_expires_at = db.Column(
+        db.DateTime,
+        nullable=True
+    )
+
+    password_reset_sent_at = db.Column(
+        db.DateTime,
+        nullable=True
+    )
+
+    session_version = db.Column(
+        db.Integer,
+        nullable=False,
+        default=1,
+        server_default="1"
+    )
+
     password_hash = db.Column(
         db.String(256),
         nullable=False
@@ -128,6 +151,9 @@ class User(UserMixin, db.Model):
             self.password_hash,
             password
         )
+
+    def get_id(self):
+        return f"{self.id}:{self.session_version}"
 
     def __repr__(self):
         return f"<User {self.username}>"

@@ -5,10 +5,11 @@ import json
 import re
 import calendar
 from decimal import Decimal
+from urllib.parse import urlparse
 
 import pytest
 
-from app import create_app, db
+from app import create_app, db, login_manager
 from app.models import User, SavingsGoal, Transaction, RecurringItem
 from app.services import (
     exchange_rate_service,
@@ -118,6 +119,20 @@ def verification_email_sender(monkeypatch):
 
     monkeypatch.setattr(
         "app.routes.auth.send_verification_email",
+        capture_email
+    )
+    return sent_messages
+
+
+@pytest.fixture
+def password_reset_email_sender(monkeypatch):
+    sent_messages = []
+
+    def capture_email(recipient, reset_url):
+        sent_messages.append((recipient, reset_url))
+
+    monkeypatch.setattr(
+        "app.routes.auth.send_password_reset_email",
         capture_email
     )
     return sent_messages
@@ -2197,6 +2212,257 @@ def test_resend_verification_obeys_cooldown(
 
     assert b"Please wait" in response.data
     assert verification_email_sender == []
+
+
+def test_login_page_links_to_forgot_password(client):
+    response = client.get("/login")
+
+    assert response.status_code == 200
+    assert b'href="/forgot-password"' in response.data
+
+
+def test_forgot_password_sends_reset_link_for_verified_account(
+    app,
+    client,
+    registered_user,
+    password_reset_email_sender
+):
+    response = client.post(
+        "/forgot-password",
+        data={"email": registered_user["email"]},
+        follow_redirects=True
+    )
+
+    assert b"If a verified account exists for that email" in response.data
+    assert len(password_reset_email_sender) == 1
+    recipient, reset_url = password_reset_email_sender[0]
+    assert recipient == registered_user["email"]
+    token = urlparse(reset_url).path.rsplit("/", 1)[-1]
+
+    with app.app_context():
+        user = db.session.get(User, registered_user["id"])
+        assert user.password_reset_token_hash
+        assert token not in user.password_reset_token_hash
+        assert user.password_reset_expires_at is not None
+        assert user.password_reset_sent_at is not None
+
+
+def test_unknown_and_unverified_accounts_get_generic_reset_response(
+    app,
+    client,
+    password_reset_email_sender
+):
+    with app.app_context():
+        user = User(
+            username="unverifiedreset",
+            email="unverified-reset@example.com",
+            email_verified=False
+        )
+        user.set_password("Password123")
+        db.session.add(user)
+        db.session.commit()
+
+    responses = []
+    for email in (
+        "unknown-reset@example.com",
+        "unverified-reset@example.com"
+    ):
+        response = client.post(
+            "/forgot-password",
+            data={"email": email},
+            follow_redirects=True
+        )
+        responses.append(response.data)
+
+    assert b"If a verified account exists for that email" in responses[0]
+    assert b"If a verified account exists for that email" in responses[1]
+    assert password_reset_email_sender == []
+
+
+def test_password_reset_changes_password_and_invalidates_link(
+    app,
+    client,
+    registered_user,
+    password_reset_email_sender
+):
+    client.post(
+        "/forgot-password",
+        data={"email": registered_user["email"]}
+    )
+    reset_url = password_reset_email_sender[0][1]
+    reset_path = urlparse(reset_url).path
+    token = reset_path.rsplit("/", 1)[-1]
+
+    form_response = client.get(reset_path)
+    assert b"Choose a new password" in form_response.data
+
+    response = client.post(
+        reset_path,
+        data={
+            "password": "UpdatedPassword123",
+            "password_confirmation": "UpdatedPassword123"
+        },
+        follow_redirects=True
+    )
+    assert b"Your password has been reset" in response.data
+
+    with app.app_context():
+        user = db.session.get(User, registered_user["id"])
+        assert user.check_password("UpdatedPassword123")
+        assert user.session_version == 2
+        assert user.password_reset_token_hash is None
+        assert user.password_reset_expires_at is None
+
+    old_password_response = client.post(
+        "/login",
+        data={
+            "email": registered_user["email"],
+            "password": registered_user["password"]
+        },
+        follow_redirects=True
+    )
+    assert b"Invalid email or password." in old_password_response.data
+
+    new_password_response = client.post(
+        "/login",
+        data={
+            "email": registered_user["email"],
+            "password": "UpdatedPassword123"
+        },
+        follow_redirects=True
+    )
+    assert b"Dashboard" in new_password_response.data
+
+    replay_response = client.get(
+        "/reset-password/" + token,
+        follow_redirects=True
+    )
+    assert b"invalid or expired" in replay_response.data
+
+
+def test_password_reset_rejects_mismatched_passwords(
+    client,
+    registered_user,
+    password_reset_email_sender
+):
+    client.post(
+        "/forgot-password",
+        data={"email": registered_user["email"]}
+    )
+    reset_path = urlparse(password_reset_email_sender[0][1]).path
+
+    response = client.post(
+        reset_path,
+        data={
+            "password": "UpdatedPassword123",
+            "password_confirmation": "DifferentPassword123"
+        }
+    )
+
+    assert b"Passwords do not match." in response.data
+
+
+def test_password_reset_rejects_short_password(
+    client,
+    registered_user,
+    password_reset_email_sender
+):
+    client.post(
+        "/forgot-password",
+        data={"email": registered_user["email"]}
+    )
+    reset_path = urlparse(password_reset_email_sender[0][1]).path
+
+    response = client.post(
+        reset_path,
+        data={
+            "password": "short",
+            "password_confirmation": "short"
+        }
+    )
+
+    assert b"Password must be at least 8 characters." in response.data
+
+
+def test_expired_password_reset_link_is_rejected(
+    app,
+    client,
+    registered_user,
+    password_reset_email_sender
+):
+    client.post(
+        "/forgot-password",
+        data={"email": registered_user["email"]}
+    )
+    reset_path = urlparse(password_reset_email_sender[0][1]).path
+
+    with app.app_context():
+        user = db.session.get(User, registered_user["id"])
+        user.password_reset_expires_at = (
+            datetime.now(timezone.utc).replace(tzinfo=None)
+            - timedelta(seconds=1)
+        )
+        db.session.commit()
+
+    response = client.get(reset_path, follow_redirects=True)
+    assert b"invalid or expired" in response.data
+
+    with app.app_context():
+        user = db.session.get(User, registered_user["id"])
+        assert user.password_reset_token_hash is None
+
+
+def test_password_reset_respects_resend_cooldown(
+    app,
+    client,
+    registered_user,
+    password_reset_email_sender
+):
+    with app.app_context():
+        user = db.session.get(User, registered_user["id"])
+        user.password_reset_sent_at = (
+            datetime.now(timezone.utc).replace(tzinfo=None)
+        )
+        db.session.commit()
+
+    response = client.post(
+        "/forgot-password",
+        data={"email": registered_user["email"]},
+        follow_redirects=True
+    )
+
+    assert b"If a verified account exists for that email" in response.data
+    assert password_reset_email_sender == []
+
+
+def test_legacy_login_session_is_invalidated_after_password_reset(
+    app,
+    registered_user
+):
+    client = app.test_client()
+
+    client.post(
+        "/login",
+        data={
+            "email": registered_user["email"],
+            "password": registered_user["password"]
+        }
+    )
+    with client.session_transaction() as session:
+        session["_user_id"] = str(registered_user["id"])
+
+    assert client.get("/").status_code == 200
+
+    with app.app_context():
+        user = db.session.get(User, registered_user["id"])
+        user.session_version += 1
+        db.session.commit()
+
+        assert user.session_version == 2
+        with app.test_request_context():
+            assert login_manager.user_callback(
+                str(registered_user["id"])
+            ) is None
 
 
 def test_auth_login_rejects_unknown_email(client):
